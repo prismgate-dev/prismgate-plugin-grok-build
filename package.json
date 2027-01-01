@@ -1,0 +1,30 @@
+{
+  "name": "@prismgate/plugin-grok-build",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "./index.mjs",
+  "license": "MIT",
+  "description": "Official Grok Build OAuth plugin for PrismGate",
+  "repository": "https://github.com/prismgate-dev/prismgate-plugin-grok-build",
+  "engines": {
+    "node": ">=24"
+  },
+  "prismGate": {
+    "manifest": "prism-plugin.json"
+  },
+  "files": [
+    "prism-plugin.json",
+    "index.mjs",
+    "oauth.mjs",
+    "upstream.mjs",
+    "chat.mjs",
+    "video.mjs",
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

@@ -1,0 +1,32 @@
+name: Plugin CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/checkout@v4
+        with:
+          repository: prismgate-dev/PrismGate
+          ref: 3d8a46776acee906bae35245ad3dda3763cc7774
+          path: prismgate-sdk
+          sparse-checkout: packages/plugin-sdk
+          persist-credentials: false
+      - name: Validate manifest and scan package
+        run: node prismgate-sdk/packages/plugin-sdk/check.mjs --security
+      - name: Run offline protocol tests
+        run: npm test
+      - name: Verify packaged files
+        run: npm pack --dry-run

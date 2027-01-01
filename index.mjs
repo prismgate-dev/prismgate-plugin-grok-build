@@ -1,0 +1,259 @@
+import { randomUUID } from 'node:crypto';
+import { accessToken, credentialKey, discardPending, fingerprint, parseCredential } from './oauth.mjs';
+import { BASE, errorResult, RequestError, responseJson, send } from './upstream.mjs';
+import { chatPayload, chatResult } from './chat.mjs';
+import { VIDEO_MODEL, videoCreated, videoId, videoPayload, videoStatus } from './video.mjs';
+
+const id = 'grok-build';
+const accountsKey = 'ext-accounts/' + id;
+const catalogTtl = 60000;
+const accountList = ctx => ctx.store.read(accountsKey) || [];
+const active = (ctx, accountId) => accountList(ctx).filter(account => account.enabled &&
+  (!accountId || account.id === accountId));
+const running = ctx => !ctx.store.read('stopped') && active(ctx).length > 0;
+const catalogRequests = new Map();
+
+export const guides = () => [{
+  id: 'device-oauth',
+  title: '通过 Device OAuth 授权 Grok Build',
+  description: '为 PrismGate 单独完成设备授权，然后将凭证保存为 API Key 账号。',
+  localFile: 'README.md',
+  localLabel: '打开 Device OAuth 授权步骤',
+}];
+
+async function request(ctx, account, path, options = {}) {
+  const access = await accessToken(ctx, account);
+  const sendCurrent = async token => {
+    if (!active(ctx, account.id).some(row => row.revision === account.revision) || !running(ctx)) {
+      throw new RequestError(409, 'ACCOUNT_CHANGED', 'Grok Build 账号已停用或更新');
+    }
+    return send(token, path, { ...options, signal: ctx.signal });
+  };
+  let response = await sendCurrent(access);
+  if (response.status === 401 && ctx.store.read(credentialKey(account.id))?.refresh_token) {
+    await response.body?.cancel();
+    response = await sendCurrent(await accessToken(ctx, account, access));
+  }
+  if (!response.ok) throw await errorResult(response, options.operation);
+  return response;
+}
+
+export async function discoverModels(ctx, account) {
+  const response = await request(ctx, account, '/models');
+  const body = await responseJson(response);
+  if (!Array.isArray(body?.data)) throw new RequestError(502, 'MODEL_PROTOCOL', 'Grok Build 模型目录格式无效');
+  const rows = new Map();
+  for (const model of body.data) {
+    if (model?.hidden || model?._meta?.hidden || model?.allowed === false || model?.enabled === false) continue;
+    const modelId = model?.id || model?.model || model?.modelId || model?._meta?.model || model?._meta?.modelId;
+    if (typeof modelId !== 'string' || !modelId.trim()) continue;
+    const name = modelId.trim();
+    if (name !== VIDEO_MODEL && /image|imagine|video|audio|speech|music|realtime|embedding|moderation/i.test(name)) continue;
+    rows.set(name, {
+      id: name, category: name === VIDEO_MODEL ? 'video' : 'text',
+      title: typeof model.name === 'string' ? model.name : name, source: 'live',
+    });
+  }
+  return [...rows.values()];
+}
+
+function catalogFor(ctx, snapshot, args) {
+  const cached = snapshot.cachedModels || [];
+  if (args.pausedAccountIds?.includes(snapshot.id)) {
+    return cached.map(model => ({ ...model, source: 'cached' }));
+  }
+  if (!args.force && snapshot.modelsUpdatedAt && Date.now() - snapshot.modelsUpdatedAt < catalogTtl) {
+    return cached.map(model => ({ ...model, source: 'cached' }));
+  }
+  if (catalogRequests.has(snapshot.revision)) return catalogRequests.get(snapshot.revision);
+  const result = (async () => {
+    let models;
+    try { models = await discoverModels(ctx, snapshot); }
+    catch (error) {
+      if (error.status === 429) return cached.map(model => ({ ...model, source: 'cached' }));
+      if (![401, 403].includes(error.status)) return [];
+      models = [];
+    }
+    const list = accountList(ctx);
+    const account = list.find(row => row.id === snapshot.id && row.enabled && row.revision === snapshot.revision);
+    if (!account) return [];
+    account.cachedModels = models;
+    account.discoveryRevision = account.revision;
+    account.modelsUpdatedAt = Date.now();
+    ctx.store.save(accountsKey, list);
+    return models;
+  })().finally(() => catalogRequests.delete(snapshot.revision));
+  catalogRequests.set(snapshot.revision, result);
+  return result;
+}
+
+function changeAccount(ctx, op, args) {
+  const list = accountList(ctx);
+  const existing = args.id ? list.find(row => row.id === args.id) : undefined;
+  if (args.id && !existing) throw Error('找不到该 Grok Build 账号');
+  if (op === 'login' || op === 'addAccount') {
+    const label = typeof args.label === 'string' ? args.label.trim() : '';
+    if (!label || label.length > 48) throw Error('请输入账号名称，最多 48 个字符');
+    if (args.baseUrl?.trim() && args.baseUrl.trim().replace(/\/+$/, '') !== BASE) {
+      throw Error('请使用 Grok Build 默认服务地址');
+    }
+    const credential = parseCredential(args.apiKey);
+    const credentialFingerprint = fingerprint(credential.refresh_token || credential.access_token);
+    if (list.some(row => {
+      if (row.id === existing?.id) return false;
+      const other = ctx.store.read(credentialKey(row.id));
+      return other && (other.originalFingerprint === credentialFingerprint ||
+        (credential.refresh_token && other.refresh_token === credential.refresh_token) ||
+        (credential.access_token && other.access_token === credential.access_token));
+    })) throw Error('该 OAuth 凭证已保存，请为另一个账号单独授权');
+    const account = { id: existing?.id ?? randomUUID(), label, enabled: true, mode: 'api-key',
+      baseUrl: BASE, status: 'ok', revision: randomUUID() };
+    const key = credentialKey(account.id);
+    const previous = ctx.store.read(key);
+    // 重存相同的初始 refresh_token 时保留已轮换的凭证。
+    const sameGrant = previous && (previous.originalFingerprint === credentialFingerprint ||
+      (credential.refresh_token && previous.refresh_token === credential.refresh_token));
+    if (sameGrant && previous.client_id === credential.client_id) {
+      existing.label = label;
+      existing.enabled = true;
+      ctx.store.save(accountsKey, list);
+      return { status: 'success' };
+    }
+    ctx.store.save(key, { ...credential, originalFingerprint: credentialFingerprint, revision: account.revision });
+    try {
+      ctx.store.save(accountsKey, [...list.filter(row => row.id !== account.id), account]);
+    } catch (error) {
+      ctx.store.save(key, previous ?? null);
+      throw error;
+    }
+    if (existing) discardPending(existing.revision);
+    return { status: 'success' };
+  }
+  if (!existing) throw Error('找不到该 Grok Build 账号');
+  if (op === 'toggleAccount') {
+    existing.enabled = Boolean(args.enabled);
+    ctx.store.save(accountsKey, list);
+    return true;
+  }
+  if (op === 'removeAccount') {
+    ctx.store.save(accountsKey, list.filter(row => row.id !== existing.id));
+    ctx.store.save(credentialKey(existing.id), null);
+    discardPending(existing.revision);
+    return true;
+  }
+  throw Error('不支持的 Grok Build 账号操作');
+}
+
+export default {
+  id,
+  guides,
+  isRunning: running,
+  status(ctx) {
+    const total = accountList(ctx).length;
+    const ready = active(ctx).length;
+    return {
+      id, running: running(ctx), defaultUrl: BASE, accountDriver: 'api-key', supportsWebAuth: false,
+      usage: ctx.manifest.usage, guides: guides(),
+      account: { total, ready, warn: 0, disabled: total - ready, state: ready ? 'ok' : 'missing',
+        summary: ready ? '已启用 ' + ready + ' 个 Grok Build 账号' : '请配置 Grok Build OAuth 凭证' },
+    };
+  },
+  power(ctx, op) {
+    if (!['start', 'stop'].includes(op)) throw Error('无效操作');
+    ctx.store.save('stopped', op === 'stop');
+    return true;
+  },
+  accounts(ctx, op, args = {}) {
+    if (op !== 'accounts') return changeAccount(ctx, op, args);
+    return accountList(ctx).map(({ id, label, baseUrl, enabled, modelsUpdatedAt, cachedModels }) => ({
+      id, label, baseUrl, enabled, mode: 'api-key', status: enabled ? 'ok' : 'disabled',
+      modelCount: cachedModels?.length, modelsUpdatedAt,
+    }));
+  },
+  endpoint(ctx, { accountId } = {}) {
+    const account = active(ctx, accountId)[0];
+    if (!account || !running(ctx)) throw Error('没有可用的 Grok Build 账号');
+    // 宿主将 web 端点交给插件原生执行，凭证和固定网络地址由插件持有。
+    return { mode: 'web', accountId: account.id, baseUrl: BASE, revision: account.revision };
+  },
+  async models(ctx, args = {}) {
+    if (!running(ctx)) return [];
+    const accounts = active(ctx, args.accountId);
+    const lists = await Promise.all(accounts.map(account => catalogFor(ctx, account, args)));
+    if (!running(ctx)) return [];
+    const current = new Map(active(ctx, args.accountId).map(row => [row.id, row]));
+    const merged = new Map();
+    for (const [i, account] of accounts.entries()) {
+      if (current.get(account.id)?.revision !== account.revision) continue;
+      for (const model of lists[i]) {
+        const entry = merged.get(model.id) ?? { ...model, accountIds: [], quotaState: 'unknown' };
+        if (model.source === 'live') entry.source = 'live';
+        if (!args.pausedAccountIds?.includes(account.id)) entry.accountIds.push(account.id);
+        merged.set(model.id, entry);
+      }
+    }
+    return [...merged.values()].map(model => ({
+      ...model, accountId: model.accountIds[0], eligibleAccountCount: model.accountIds.length,
+      totalAccountCount: current.size, unavailableReason: model.accountIds.length ? null : 'busy',
+    }));
+  },
+  refreshModels(ctx, args = {}) {
+    return this.models(ctx, { ...args, force: true });
+  },
+  async execute(ctx, req = {}) {
+    try {
+      const account = active(ctx, req.accountId)[0];
+      if (!account || !running(ctx)) throw new RequestError(401, 'ACCOUNT_REQUIRED', '请配置可用的 Grok Build OAuth 账号');
+      if (req.webRevision !== undefined && (req.accountId !== account.id || req.webRevision !== account.revision)) {
+        throw new RequestError(409, 'ACCOUNT_CHANGED', 'Grok Build 账号凭证已变更');
+      }
+      const body = req.body ?? {};
+      const model = req.model ?? body.model ?? (req.task && req.kind === 'video' ? VIDEO_MODEL : undefined);
+      if (req.kind === 'video' || model === VIDEO_MODEL) {
+        if (model !== VIDEO_MODEL) throw new RequestError(400, 'INVALID_MODEL', '此视频模型不受 Grok Build 插件支持');
+        if (req.task) {
+          const remote = videoId(req.remote);
+          if (!remote) throw new RequestError(400, 'INVALID_TASK', '视频任务编号无效');
+          return await videoStatus(await request(ctx, account, '/videos/' + remote, { model }), remote);
+        }
+        const config = ctx.getConfig?.() ?? ctx.store.read('plugin-config/' + id) ?? {};
+        const payload = videoPayload(body, config);
+        return await videoCreated(await request(ctx, account, '/videos/generations', {
+          payload, model, operation: 'video-create',
+        }));
+      }
+      if (!model || !['chat', 'responses', undefined].includes(req.kind)) {
+        throw new RequestError(400, 'INVALID_MODEL', '请选择 Grok Build 文本或视频模型');
+      }
+      const responses = req.kind === 'responses';
+      const payload = chatPayload(body, model, responses);
+      const response = await request(ctx, account, '/responses', {
+        payload, model, stream: payload.stream === true, timeout: 145000,
+      });
+      return await chatResult(response, body, model, responses);
+    } catch (err) {
+      if (err instanceof RequestError) return err.result();
+      return new RequestError(502, 'GROK_BUILD_FAILURE', 'Grok Build 请求中断或响应无效').result();
+    }
+  },
+  async testModel(ctx, args = {}) {
+    const started = Date.now();
+    const candidate = (await this.models(ctx, { accountId: args.accountId })).find(row => row.id === args.model);
+    const prompt = String(args.prompt || 'Hi');
+    const req = { accountId: candidate?.accountId, model: args.model, kind: candidate?.category === 'video' ? 'video' : 'chat',
+      body: { prompt, messages: [{ role: 'user', content: prompt }] } };
+    let result = candidate?.accountId ? await this.execute(ctx, req)
+      : { status: 403, body: { error: '当前账号无可用模型' } };
+    const deadline = started + 100000;
+    while (result.state === 'processing' && Date.now() < deadline && !ctx.signal?.aborted) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      result = await this.execute(ctx, { ...req, task: true, remote: result.remote });
+    }
+    const { body } = result;
+    const videos = body.videos ?? [];
+    const text = body.choices?.[0]?.message?.content || (videos.length ? '已生成视频' : '');
+    return { ok: result.status < 300 && Boolean(videos.length || text),
+      text, videos, images: [], audios: [], error: body.error || (text ? '' : '未收到已完成的模型响应'),
+      elapsed_ms: Date.now() - started };
+  },
+};
