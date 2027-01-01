@@ -223,3 +223,91 @@ test('429、周额度和可能已受理的任务分别返回正确的切号信�
   assert.equal(unknown.body.code, 'SUBMISSION_UNKNOWN');
   assert.equal(unknown.retryable, undefined);
 });
+
+test('设备授权请求使用 Build 表单，支持默认和上游指定的轮询时间', async t => {
+  const ctx = context();
+  assert.equal(manifest.accountDriver, 'device-oauth');
+  assert.equal(plugin.status(ctx).accountDriver, 'device-oauth');
+  assert.equal(plugin.status(ctx).supportsWebAuth, false);
+  const uri = 'https://auth.x.ai/activate';
+  const reply = { device_code: 'device', user_code: 'AB-CD', verification_uri: uri };
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, 'https://auth.x.ai/oauth2/device/code');
+    assert.equal(options.method, 'POST');
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.headers['content-type'], 'application/x-www-form-urlencoded');
+    assert.deepEqual(Object.fromEntries(options.body), {
+      client_id: CLIENT_ID, referrer: 'grok-build',
+      scope: 'openid profile email offline_access grok-cli:access api:access conversations:read conversations:write workspaces:read workspaces:write',
+    });
+    return Response.json(reply);
+  });
+  const session = await plugin.deviceAuthStart(ctx);
+  assert.deepEqual(session, { deviceCode: 'device', userCode: 'AB-CD', verificationUri: uri,
+    verificationUriComplete: '', interval: 5, expiresIn: 600 });
+  Object.assign(reply, { verification_uri_complete: uri + '?code=AB-CD', interval: 7, expires_in: 900 });
+  assert.deepEqual(await plugin.deviceAuthStart(ctx), { ...session,
+    verificationUriComplete: reply.verification_uri_complete, interval: 7, expiresIn: 900 });
+  delete reply.device_code;
+  await assert.rejects(plugin.deviceAuthStart(ctx), /授权码/);
+});
+
+for (const [error, expected] of [
+  ['authorization_pending', { status: 'pending' }],
+  ['slow_down', { status: 'slow_down', interval: 10 }],
+  ['expired_token', { status: 'expired', error: '设备授权码已过期，请重新获取' }],
+  ['access_denied', { status: 'denied', error: '用户已拒绝本次授权' }],
+]) {
+  test('设备轮询不写入账号 · ' + error, async t => {
+    const ctx = context();
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+      assert.equal(url, 'https://auth.x.ai/oauth2/token');
+      assert.equal(options.method, 'POST');
+      assert.equal(options.redirect, 'error');
+      assert.deepEqual(Object.fromEntries(options.body), {
+        client_id: CLIENT_ID, device_code: 'device', grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+      });
+      return Response.json({ error }, { status: 400 });
+    });
+    assert.deepEqual(await plugin.deviceAuthPoll(ctx, { deviceCode: 'device' }), expected);
+    assert.equal(ctx.store.read(accountsKey), undefined);
+  });
+}
+
+test('设备授权与导入账号共存，保存轮换凭证并只返回账号摘要', async t => {
+  const ctx = context();
+  const first = add(ctx, 'A', 'fixture-original');
+  const tokens = { access_token: 'fixture-access', refresh_token: 'fixture-refresh', expires_in: 300 };
+  t.mock.method(globalThis, 'fetch', async () => Response.json(tokens));
+  const before = Date.now();
+  const args = { deviceCode: 'device', label: ' B ' };
+  const result = await plugin.deviceAuthPoll(ctx, args);
+  const [a, b] = ctx.store.read(accountsKey);
+  assert.equal(a.id, first);
+  assert.equal(ctx.store.read('oauth/' + first).refresh_token, 'fixture-original');
+  assert.deepEqual(result, { status: 'authorized', account: { id: b.id, label: 'B' } });
+  assert.doesNotMatch(JSON.stringify([a, b]), /fixture-/);
+  const saved = ctx.store.read('oauth/' + b.id);
+  assert.equal(saved.access_token, tokens.access_token);
+  assert.equal(saved.refresh_token, tokens.refresh_token);
+  assert.equal(saved.client_id, CLIENT_ID);
+  assert.equal(saved.revision, b.revision);
+  assert.ok(saved.expires_at >= before + 300000 && saved.expires_at <= Date.now() + 300000);
+  await assert.rejects(plugin.deviceAuthPoll(ctx, args), /已保存/);
+  assert.equal(plugin.status(ctx).account.total, 2);
+});
+
+test('设备授权异常不暴露上游敏感信息或写入无效账号', async t => {
+  const ctx = context();
+  const replies = [
+    Response.json({ error: 'unknown', error_description: 'fixture-secret' }, { status: 400 }),
+    Response.json({ refresh_token: 'fixture-secret' }),
+  ];
+  t.mock.method(globalThis, 'fetch', async () => replies.shift());
+  await assert.rejects(plugin.deviceAuthPoll(ctx), /缺少设备授权码/);
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(plugin.deviceAuthPoll(ctx, { deviceCode: 'device' }),
+      { message: 'Grok Build 设备授权失败，请重新获取授权码' });
+  }
+  assert.equal(ctx.store.read(accountsKey), undefined);
+});

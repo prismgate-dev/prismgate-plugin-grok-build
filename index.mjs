@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { accessToken, credentialKey, discardPending, fingerprint, parseCredential } from './oauth.mjs';
+import { CLIENT_ID, TOKEN_URL, field, accessToken, credentialKey, discardPending, fingerprint, parseCredential } from './oauth.mjs';
 import { BASE, errorResult, RequestError, responseJson, send } from './upstream.mjs';
 import { chatPayload, chatResult } from './chat.mjs';
 import { VIDEO_MODEL, videoCreated, videoId, videoPayload, videoStatus } from './video.mjs';
@@ -16,7 +16,7 @@ const catalogRequests = new Map();
 export const guides = () => [{
   id: 'device-oauth',
   title: '通过 Device OAuth 授权 Grok Build',
-  description: '为 PrismGate 单独完成设备授权，然后将凭证保存为 API Key 账号。',
+  description: '打开验证链接并确认短码，授权后自动保存账号。',
   localFile: 'README.md',
   localLabel: '打开 Device OAuth 授权步骤',
 }];
@@ -87,17 +87,39 @@ function catalogFor(ctx, snapshot, args) {
   return result;
 }
 
-function changeAccount(ctx, op, args) {
+const scope = 'openid profile email offline_access grok-cli:access api:access conversations:read conversations:write workspaces:read workspaces:write';
+
+async function deviceRequest(ctx, url, params) {
+  const timeout = AbortSignal.timeout(15000);
+  const response = await fetch(url, {
+    method: 'POST', redirect: 'error', signal: ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout,
+    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+    body: new URLSearchParams({ client_id: CLIENT_ID, ...params }),
+  });
+  return { ok: response.ok, data: await responseJson(response) };
+}
+
+function seconds(value, fallback) {
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? n : fallback;
+}
+
+function accountLabel(value) {
+  const label = typeof value === 'string' ? value.trim() : '';
+  if (!label || label.length > 48) throw Error('请输入账号名称，最多 48 个字符');
+  return label;
+}
+
+function changeAccount(ctx, op, args, deviceCredential) {
   const list = accountList(ctx);
   const existing = args.id ? list.find(row => row.id === args.id) : undefined;
   if (args.id && !existing) throw Error('找不到该 Grok Build 账号');
   if (op === 'login' || op === 'addAccount') {
-    const label = typeof args.label === 'string' ? args.label.trim() : '';
-    if (!label || label.length > 48) throw Error('请输入账号名称，最多 48 个字符');
+    const label = accountLabel(args.label);
     if (args.baseUrl?.trim() && args.baseUrl.trim().replace(/\/+$/, '') !== BASE) {
       throw Error('请使用 Grok Build 默认服务地址');
     }
-    const credential = parseCredential(args.apiKey);
+    const credential = deviceCredential ?? parseCredential(args.apiKey);
     const credentialFingerprint = fingerprint(credential.refresh_token || credential.access_token);
     if (list.some(row => {
       if (row.id === existing?.id) return false;
@@ -127,6 +149,7 @@ function changeAccount(ctx, op, args) {
       throw error;
     }
     if (existing) discardPending(existing.revision);
+    if (deviceCredential) return { status: 'authorized', account: { id: account.id, label } };
     return { status: 'success' };
   }
   if (!existing) throw Error('找不到该 Grok Build 账号');
@@ -148,11 +171,43 @@ export default {
   id,
   guides,
   isRunning: running,
+  async deviceAuthStart(ctx, args = {}) {
+    const { ok, data } = await deviceRequest(ctx, 'https://auth.x.ai/oauth2/device/code', {
+      scope, referrer: 'grok-build',
+    });
+    if (!ok || data?.error || !field(data?.device_code) || !field(data?.user_code) ||
+        !field(data?.verification_uri)) throw Error('无法获取 Grok Build 设备授权码');
+    return {
+      deviceCode: data.device_code, userCode: data.user_code,
+      verificationUri: data.verification_uri, verificationUriComplete: field(data.verification_uri_complete),
+      interval: seconds(data.interval, 5), expiresIn: seconds(data.expires_in, 600),
+    };
+  },
+  async deviceAuthPoll(ctx, args = {}) {
+    const deviceCode = field(args.deviceCode);
+    if (!deviceCode) throw Error('缺少设备授权码');
+    const label = accountLabel(args.label ?? 'Grok Build');
+    const { ok, data } = await deviceRequest(ctx, TOKEN_URL, {
+      grant_type: 'urn:ietf:params:oauth:grant-type:device_code', device_code: deviceCode,
+    });
+    switch (data?.error) {
+      case 'authorization_pending': return { status: 'pending' };
+      case 'slow_down': return { status: 'slow_down', interval: 10 };
+      case 'expired_token': return { status: 'expired', error: '设备授权码已过期，请重新获取' };
+      case 'access_denied': return { status: 'denied', error: '用户已拒绝本次授权' };
+    }
+    if (!ok || data?.error || !field(data?.access_token)) throw Error('Grok Build 设备授权失败，请重新获取授权码');
+    const credential = parseCredential(JSON.stringify({
+      access_token: data.access_token, refresh_token: data.refresh_token,
+      expires_at: Date.now() + seconds(data.expires_in, 3600) * 1000,
+    }));
+    return changeAccount(ctx, 'login', { label }, credential);
+  },
   status(ctx) {
     const total = accountList(ctx).length;
     const ready = active(ctx).length;
     return {
-      id, running: running(ctx), defaultUrl: BASE, accountDriver: 'api-key', supportsWebAuth: false,
+      id, running: running(ctx), defaultUrl: BASE, accountDriver: 'device-oauth', supportsWebAuth: false,
       usage: ctx.manifest.usage, guides: guides(),
       account: { total, ready, warn: 0, disabled: total - ready, state: ready ? 'ok' : 'missing',
         summary: ready ? '已启用 ' + ready + ' 个 Grok Build 账号' : '请配置 Grok Build OAuth 凭证' },

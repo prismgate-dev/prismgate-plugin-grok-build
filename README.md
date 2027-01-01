@@ -4,54 +4,15 @@ PrismGate 官方 Grok Build 插件。使用 Grok Build OAuth 授权逐账号发�
 
 ## Device OAuth 授权
 
-您可以使用以下 PowerShell 7 脚本为 PrismGate 取得一份独立的设备授权。脚本访问 xAI 的设备授权和令牌端点，只显示验证地址及短验证码。请在浏览器打开该地址并完成授权。成功后，脚本将凭证 JSON 放入剪贴板，供下一步粘贴。
+在支持 `device-oauth` 的 PrismGate 中打开 Grok Build，添加账号。授权期间可填写账号名称，默认使用 Grok Build。
 
-```powershell
-& {
-  $clientId = 'b1a00492-073a-47ea-816f-4c329264a828'
-  $auth = 'https://auth.x.ai/oauth2'
-  $headers = @{
-    'x-grok-client-version' = '2.0.15'
-    'x-grok-client-surface' = 'ui'
-  }
-  $scope = 'openid profile email offline_access grok-cli:access api:access conversations:read conversations:write workspaces:read workspaces:write'
-  $device = Invoke-RestMethod "$auth/device/code" -Method Post -Headers $headers `
-    -MaximumRedirection 0 -ContentType 'application/x-www-form-urlencoded' `
-    -Body @{ client_id = $clientId; scope = $scope; referrer = 'grok-build' }
-  Write-Host "请打开 $($device.verification_uri) 并输入 $($device.user_code)"
-  $interval = if ($device.interval -gt 0) { [int]$device.interval } else { 5 }
-  $lifetime = if ($device.expires_in -gt 0) { [int]$device.expires_in } else { 1800 }
-  $deadline = [DateTimeOffset]::UtcNow.AddSeconds($lifetime)
-  while ([DateTimeOffset]::UtcNow -lt $deadline) {
-    Start-Sleep -Seconds $interval
-    $token = Invoke-RestMethod "$auth/token" -Method Post -Headers $headers `
-      -MaximumRedirection 0 -ContentType 'application/x-www-form-urlencoded' `
-      -SkipHttpErrorCheck -StatusCodeVariable status -Body @{
-        client_id = $clientId
-        grant_type = 'urn:ietf:params:oauth:grant-type:device_code'
-        device_code = $device.device_code
-      }
-    if ($status -eq 200 -and $token.access_token) {
-      @{
-        access_token = $token.access_token
-        refresh_token = $token.refresh_token
-        client_id = $clientId
-        expires_at = [DateTimeOffset]::UtcNow.AddSeconds([double]$token.expires_in).ToUnixTimeSeconds()
-      } | ConvertTo-Json -Compress | Set-Clipboard
-      Write-Host '授权成功。请将剪贴板内容粘贴到 PrismGate 的 API Key 输入框。'
-      return
-    }
-    if ($token.error -eq 'authorization_pending') { continue }
-    if ($token.error -eq 'slow_down') { $interval += 5; continue }
-    throw "设备授权失败（HTTP $status），请重新开始。"
-  }
-  throw '设备授权已过期，请重新开始。'
-}
-```
+1. 发起设备授权，打开显示的 xAI 验证链接，按提示输入或核对短码。
+2. 在浏览器中确认授权，回到 PrismGate 等待账号自动保存。短码过期后请重新发起授权。
+3. 刷新模型目录。添加多个账号时，请为每个账号分别授权。
 
-1. 在 PrismGate 的 Grok Build 插件中添加 API Key 账号。若界面要求填写服务地址，使用 https://cli-chat-proxy.grok.com/v1 。
-2. 将剪贴板里的 JSON 粘贴到 API Key 字段，保存后清除剪贴板内容。也可填写独立授权的 `refresh_token` 或 JWT access_token。若 access_token 是不透明字符串，请写成 `access_token=` 后接令牌，或使用 JSON。只导入 access_token 时，过期后需要重新导入。
-3. 刷新模型目录。添加多个账号时，为每个账号分别完成授权。
+### 备用方式 · 导入凭证
+
+已有独立授权时，可选择「导入凭证」，填写账号名称并使用默认服务地址。支持直接粘贴 `refresh_token` 或包含 `refresh_token`、`access_token`、`client_id`、`expires_at` 的 JSON。也可单独导入 JWT 或以 `access_token=` 开头的不透明访问令牌，过期后需重新导入。
 
 OAuth 的 `refresh_token` 可能在每次刷新后轮换。请勿将同一授权同时交给官方 CLI 或其他网关。令牌通过 PrismGate 的插件存储按账号保存。当前宿主的本地 SQLite 存储不提供字段级加密，请将数据目录和备份视为敏感文件。
 

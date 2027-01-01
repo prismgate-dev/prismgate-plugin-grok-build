@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { errorResult, responseJson, RequestError } from './upstream.mjs';
 
 export const CLIENT_ID = 'b1a00492-073a-47ea-816f-4c329264a828';
-const TOKEN_URL = 'https://auth.x.ai/oauth2/token';
+export const TOKEN_URL = 'https://auth.x.ai/oauth2/token';
 const pending = new Map();
 const refreshes = new Map();
 
@@ -23,7 +23,7 @@ function jwtExpiry(value) {
   }
 }
 
-function field(value) {
+export function field(value) {
   if (value == null || value === '') return '';
   if (typeof value !== 'string' || !value.trim() || /\s/.test(value.trim())) {
     throw Error('OAuth 凭证字段格式无效');

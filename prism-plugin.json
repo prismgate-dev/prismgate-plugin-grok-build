@@ -4,10 +4,10 @@
   "family": "Grok",
   "service": "grok-build",
   "adapter": "grok-build",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "protocolVersion": 1,
   "entry": "index.mjs",
-  "accountDriver": "api-key",
+  "accountDriver": "device-oauth",
   "capabilities": [
     "text",
     "video"
@@ -95,8 +95,8 @@
   "usage": {
     "summary": "通过 Device OAuth 为 PrismGate 单独授权。",
     "steps": [
-      "按照插件指南完成设备授权。",
-      "添加 API Key 账号，填入授权凭证并使用默认服务地址。",
+      "添加账号，输入名称并发起设备授权。",
+      "打开验证链接并确认短码，授权后账号会自动保存。",
       "刷新模型目录。可为不同 OAuth 授权分别添加账号。"
     ]
   }
