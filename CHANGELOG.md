@@ -1,5 +1,8 @@
 # 更新日志
 
+## 1.3.2
+- 统一状态徽章文案为标准 `ready/total 可用` / `未登录`，与全部官方及社区插件对齐。
+
 ## 1.3.1
 - 补齐标准多账号故障转移 `cooldownScope` 粒度声明：周额度耗尽返回 `cooldownScope: 'account'`，单模型 429 限流返回 `cooldownScope: 'model'`。
 

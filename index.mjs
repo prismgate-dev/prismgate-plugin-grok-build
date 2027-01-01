@@ -316,7 +316,7 @@ export default {
       id, running: running(ctx), defaultUrl: BASE, accountDriver: 'device-oauth', supportsWebAuth: false,
       usage: ctx.manifest.usage, guides: guides(),
       account: { total, ready, warn: 0, disabled: total - ready, state: ready ? 'ok' : 'missing',
-        summary: ready ? '已启用 ' + ready + ' 个 Grok Build 账号' : '请配置 Grok Build OAuth 凭证' },
+        summary: total ? `${ready}/${total} 可用` : '未登录' },
     };
   },
   power(ctx, op) {
