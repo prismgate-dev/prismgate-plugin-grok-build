@@ -13,6 +13,8 @@ const active = (ctx, accountId) => accountList(ctx).filter(account => account.en
   (!accountId || account.id === accountId));
 const running = ctx => !ctx.store.read('stopped') && active(ctx).length > 0;
 const catalogRequests = new Map();
+const identityMissingHint = '未识别当前 Grok Build 账号';
+const pluginConfig = ctx => ctx.config?.get?.() ?? ctx.getConfig?.() ?? ctx.store?.read?.('plugin-config/' + id) ?? {};
 
 function maskEmail(email) {
   if (typeof email !== 'string' || !email.includes('@')) return '';
@@ -72,6 +74,7 @@ async function fetchAccountProfile(ctx, account, modelCount) {
       refreshAt,
       expiresAt: null,
       credits: null,
+      identityMissingHint,
       ...(quotas ? { quotas } : {}),
       modelCount,
       note: notes.join(' · '),
@@ -334,14 +337,15 @@ export default {
     if (op !== 'accounts') return changeAccount(ctx, op, args);
     return accountList(ctx).map(({ id, label, identity, baseUrl, enabled, modelsUpdatedAt, cachedModels, accountInfo }) => ({
       id, label, ...(identity ? { identity } : {}), baseUrl, enabled, mode: 'api-key', status: enabled ? 'ok' : 'disabled',
-      modelCount: cachedModels?.length, modelsUpdatedAt, ...(accountInfo ? { accountInfo } : {}),
+      modelCount: cachedModels?.length, modelsUpdatedAt,
+      ...(accountInfo ? { accountInfo: { ...accountInfo, identityMissingHint } } : { accountInfo: { identityMissingHint } }),
     }));
   },
   endpoint(ctx, { accountId } = {}) {
     const account = active(ctx, accountId)[0];
     if (!account || !running(ctx)) throw Error('没有可用的 Grok Build 账号');
-    // 宿主将 web 端点交给插件原生执行，凭证和固定网络地址由插件持有。
-    return { mode: 'web', accountId: account.id, baseUrl: BASE, revision: account.revision };
+    // 新宿主按 execution: 'plugin' 回调 execute；保留 mode: 'web' 供旧宿主平滑过渡。
+    return { execution: 'plugin', mode: 'web', accountId: account.id, baseUrl: BASE, revision: account.revision };
   },
   async models(ctx, args = {}) {
     if (!running(ctx)) return [];
@@ -378,7 +382,7 @@ export default {
       const model = req.model ?? body.model ?? (req.task && req.kind === 'video' ? VIDEO_MODEL : undefined);
       if (req.kind === 'image' || req.kind === 'edit' || IMAGE_MODEL_IDS.has(model)) {
         const imageModel = IMAGE_MODEL_IDS.has(model) ? model : IMAGE_MODELS[0].id;
-        const config = ctx.getConfig?.() ?? ctx.store.read('plugin-config/' + id) ?? {};
+        const config = pluginConfig(ctx);
         const { path, payload } = imagePayload(body, imageModel, config);
         return await imageResult(await request(ctx, account, path, {
           payload, model: imageModel, timeout: 120000,
@@ -391,7 +395,7 @@ export default {
           if (!remote) throw new RequestError(400, 'INVALID_TASK', '视频任务编号无效');
           return await videoStatus(await request(ctx, account, '/videos/' + remote, { model }), remote);
         }
-        const config = ctx.getConfig?.() ?? ctx.store.read('plugin-config/' + id) ?? {};
+        const config = pluginConfig(ctx);
         const payload = videoPayload(body, config);
         return await videoCreated(await request(ctx, account, '/videos/generations', {
           payload, model, operation: 'video-create',

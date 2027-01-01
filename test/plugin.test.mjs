@@ -342,6 +342,33 @@ test('零消耗端点探活按账号权限自动暴露多模态生图与视频�
   ]);
 });
 
+test('endpoint 声明插件执行并保留旧宿主 mode 字段', () => {
+  const ctx = context();
+  const a = add(ctx, 'A', 'Bearer fixture-a');
+  const account = ctx.store.read(accountsKey)[0];
+  assert.deepEqual(plugin.endpoint(ctx, { accountId: a }), {
+    execution: 'plugin', mode: 'web', accountId: a, baseUrl: BASE, revision: account.revision,
+  });
+});
+
+test('配置优先读取 ctx.config.get，账号摘要带身份缺失提示', async t => {
+  const ctx = context();
+  const a = add(ctx, 'A', 'Bearer fixture-a');
+  ctx.store.save('plugin-config/grok-build', { defaultImageAspectRatio: '1:1', defaultImageCount: 1 });
+  ctx.config = { get: () => ({ defaultImageAspectRatio: '9:16', defaultImageCount: 3 }) };
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    assert.deepEqual(JSON.parse(options.body), {
+      model: 'grok-imagine-image', prompt: 'cube', n: 3, aspect_ratio: '9:16',
+    });
+    return Response.json({ data: [{ url: 'https://imgen.x.ai/xai-imgen/cfg.jpeg', mime_type: 'image/jpeg' }] });
+  });
+  const result = await plugin.execute(ctx, {
+    accountId: a, kind: 'image', model: 'grok-imagine-image', body: { prompt: 'cube' },
+  });
+  assert.equal(result.status, 200);
+  assert.equal(plugin.accounts(ctx, 'accounts')[0].accountInfo.identityMissingHint, '未识别当前 Grok Build 账号');
+});
+
 test('Imagine 生图、图生图编辑与 testModel 正确读取默认配置并返回图片结果', async t => {
   const ctx = context();
   const a = add(ctx, 'A', 'Bearer fixture-a');

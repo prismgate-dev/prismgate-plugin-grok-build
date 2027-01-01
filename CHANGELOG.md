@@ -1,5 +1,11 @@
 # 更新日志
 
+## 1.4.0
+- `endpoint()` 返回 `execution: 'plugin'`，同时保留 `mode: 'web'`，旧宿主仍可走插件执行。
+- 账户信息返回 `identityMissingHint: '未识别当前 Grok Build 账号'`。当前清单校验尚未接受该新字段，因此先由运行时声明。
+- 配置优先读取 `ctx.config.get()`，没有该方法时回落 `ctx.getConfig()` 与 `plugin-config/grok-build`。
+- 保留 Device OAuth、7 个模型发现路径与原有单测。
+
 ## 1.3.2
 - 统一状态徽章文案为标准 `ready/total 可用` / `未登录`，与全部官方及社区插件对齐。
 
