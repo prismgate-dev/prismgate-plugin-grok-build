@@ -14,6 +14,71 @@ const active = (ctx, accountId) => accountList(ctx).filter(account => account.en
 const running = ctx => !ctx.store.read('stopped') && active(ctx).length > 0;
 const catalogRequests = new Map();
 
+function maskEmail(email) {
+  if (typeof email !== 'string' || !email.includes('@')) return '';
+  const [local, domain] = email.trim().split('@');
+  if (!local || !domain) return '';
+  const head = local.length <= 2 ? local[0] : local.slice(0, 2);
+  return `${head}***@${domain}`;
+}
+
+function jwtTier(token) {
+  if (typeof token !== 'string' || token.split('.').length !== 3) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
+    if (Number.isInteger(payload?.tier)) return `Build Tier ${payload.tier}`;
+    if (typeof payload?.tier === 'string' && payload.tier.trim()) return payload.tier.trim();
+  } catch {}
+  return null;
+}
+
+async function fetchAccountProfile(ctx, account, modelCount) {
+  const cred = ctx.store.read(credentialKey(account.id)) || {};
+  const tierFromJwt = jwtTier(cred.access_token);
+  const [userRes, billingRes] = await Promise.all([
+    request(ctx, account, '/user', { timeout: 10000 }).then(r => responseJson(r)).catch(() => null),
+    request(ctx, account, '/billing', { timeout: 10000 }).then(r => responseJson(r)).catch(() => null),
+  ]);
+  if (!userRes && !billingRes && !tierFromJwt) return null;
+  const email = typeof userRes?.email === 'string' && userRes.email.includes('@') ? userRes.email.trim() : '';
+  const displayName = [userRes?.firstName, userRes?.lastName].filter(v => typeof v === 'string' && v.trim()).join(' ').trim();
+  const cfg = billingRes?.config || {};
+  const limit = Number(cfg?.monthlyLimit?.val);
+  const used = Number(cfg?.used?.val);
+  const hasLimit = Number.isFinite(limit) && limit > 0;
+  const hasUsed = Number.isFinite(used) && used >= 0;
+  const refreshAt = typeof cfg?.billingPeriodEnd === 'string' ? (Date.parse(cfg.billingPeriodEnd) || undefined) : undefined;
+  const tier = userRes?.teamName
+    ? `${userRes.teamName}${tierFromJwt ? ' · ' + tierFromJwt : ''}`
+    : (tierFromJwt || (userRes?.hasGrokCodeAccess ? 'Grok Build' : null));
+  const quotas = hasLimit && hasUsed
+    ? [{ label: '月度包含额度', remaining: Math.max(0, limit - used), total: limit }]
+    : undefined;
+  const notes = [
+    displayName || undefined,
+    userRes?.hasGrokCodeAccess ? '已开通 Grok Build' : undefined,
+    !hasLimit && hasUsed ? `本账期按订阅共享额度（额外已用 ${used}）` : undefined,
+    userRes?.userBlockedReason ? `受限：${userRes.userBlockedReason}` : undefined,
+  ].filter(Boolean);
+  return {
+    email,
+    maskedEmail: maskEmail(email),
+    displayName,
+    accountInfo: {
+      source: 'grok-build/user+billing',
+      checkedAt: Date.now(),
+      quotaState: hasLimit && hasUsed && used >= limit ? 'exhausted' : 'ok',
+      tier,
+      refreshAt,
+      expiresAt: null,
+      credits: null,
+      ...(quotas ? { quotas } : {}),
+      modelCount,
+      note: notes.join(' · '),
+    },
+  };
+}
+
 export const guides = () => [];
 
 async function request(ctx, account, path, options = {}) {
@@ -97,12 +162,25 @@ function catalogFor(ctx, snapshot, args) {
       if (![401, 403].includes(error.status)) return [];
       models = [];
     }
+    const profile = await fetchAccountProfile(ctx, snapshot, models.length).catch(() => null);
     const list = accountList(ctx);
     const account = list.find(row => row.id === snapshot.id && row.enabled && row.revision === snapshot.revision);
     if (!account) return [];
     account.cachedModels = models;
     account.discoveryRevision = account.revision;
     account.modelsUpdatedAt = Date.now();
+    if (profile) {
+      if (profile.maskedEmail) account.identity = profile.maskedEmail;
+      if (profile.displayName && (!account.label || account.label === 'Grok Build')) {
+        account.label = profile.displayName.slice(0, 48);
+      }
+      account.accountInfo = profile.accountInfo;
+      if (profile.email) {
+        const key = credentialKey(account.id);
+        const cred = ctx.store.read(key);
+        if (cred && cred.email !== profile.email) ctx.store.save(key, { ...cred, email: profile.email });
+      }
+    }
     ctx.store.save(accountsKey, list);
     return models;
   })().finally(() => catalogRequests.delete(snapshot.revision));
@@ -224,7 +302,12 @@ export default {
       access_token: data.access_token, refresh_token: data.refresh_token,
       expires_at: Date.now() + seconds(data.expires_in, 3600) * 1000,
     }));
-    return changeAccount(ctx, 'login', { label }, credential);
+    const saved = changeAccount(ctx, 'login', { label }, credential);
+    const created = saved?.account?.id ? active(ctx, saved.account.id)[0] : undefined;
+    if (created) {
+      await catalogFor(ctx, created, { force: true }).catch(() => null);
+    }
+    return saved;
   },
   status(ctx) {
     const total = accountList(ctx).length;
@@ -242,10 +325,16 @@ export default {
     return true;
   },
   accounts(ctx, op, args = {}) {
+    if (op === 'revealIdentity') {
+      const target = accountList(ctx).find(row => row.id === args.id);
+      if (!target) return null;
+      const cred = ctx.store.read(credentialKey(target.id));
+      return typeof cred?.email === 'string' && cred.email.includes('@') ? cred.email : null;
+    }
     if (op !== 'accounts') return changeAccount(ctx, op, args);
-    return accountList(ctx).map(({ id, label, baseUrl, enabled, modelsUpdatedAt, cachedModels }) => ({
-      id, label, baseUrl, enabled, mode: 'api-key', status: enabled ? 'ok' : 'disabled',
-      modelCount: cachedModels?.length, modelsUpdatedAt,
+    return accountList(ctx).map(({ id, label, identity, baseUrl, enabled, modelsUpdatedAt, cachedModels, accountInfo }) => ({
+      id, label, ...(identity ? { identity } : {}), baseUrl, enabled, mode: 'api-key', status: enabled ? 'ok' : 'disabled',
+      modelCount: cachedModels?.length, modelsUpdatedAt, ...(accountInfo ? { accountInfo } : {}),
     }));
   },
   endpoint(ctx, { accountId } = {}) {
