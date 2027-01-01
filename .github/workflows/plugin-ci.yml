@@ -20,12 +20,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: prismgate-dev/PrismGate
-          ref: 3d8a46776acee906bae35245ad3dda3763cc7774
+          ref: 8a0c4790b783f432a734a9ca908adef83cbe3061
           path: prismgate-sdk
           sparse-checkout: packages/plugin-sdk
           persist-credentials: false
       - name: Validate manifest and scan package
-        run: node prismgate-sdk/packages/plugin-sdk/check.mjs --security
+        run: |
+          mkdir -p prismgate-sdk/node_modules/@prismgate
+          ln -s "$GITHUB_WORKSPACE/prismgate-sdk/packages/plugin-sdk" prismgate-sdk/node_modules/@prismgate/plugin-sdk
+          node prismgate-sdk/packages/plugin-sdk/check.mjs --security
       - name: Run offline protocol tests
         run: npm test
       - name: Verify packaged files

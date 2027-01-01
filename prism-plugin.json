@@ -4,10 +4,12 @@
   "family": "Grok",
   "service": "grok-build",
   "adapter": "grok-build",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "protocolVersion": 1,
   "entry": "index.mjs",
   "accountDriver": "device-oauth",
+  "mediaHosts": ["*.x.ai", "*.grok.com", "assets.grok.com"],
+  "identityMissingHint": "未识别当前 Grok Build 账号",
   "capabilities": [
     "text",
     "image",

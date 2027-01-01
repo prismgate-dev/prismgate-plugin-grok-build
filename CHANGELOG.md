@@ -1,5 +1,8 @@
 # 更新日志
 
+## 1.4.1
+- 清单声明 `mediaHosts`（`*.x.ai`、`*.grok.com`、`assets.grok.com`）与 `identityMissingHint: '未识别当前 Grok Build 账号'`。
+
 ## 1.4.0
 - `endpoint()` 返回 `execution: 'plugin'`，同时保留 `mode: 'web'`，旧宿主仍可走插件执行。
 - 账户信息返回 `identityMissingHint: '未识别当前 Grok Build 账号'`。当前清单校验尚未接受该新字段，因此先由运行时声明。
