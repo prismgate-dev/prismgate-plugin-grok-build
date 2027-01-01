@@ -1,6 +1,6 @@
 {
   "name": "@prismgate/plugin-grok-build",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "type": "module",
   "main": "./index.mjs",
   "license": "MIT",
@@ -18,6 +18,7 @@
     "oauth.mjs",
     "upstream.mjs",
     "chat.mjs",
+    "image.mjs",
     "video.mjs",
     "icon.svg",
     "README.md",

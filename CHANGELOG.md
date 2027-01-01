@@ -1,5 +1,11 @@
 # 更新日志
 
+## 1.2.0
+- 新增多模态生图/改图支持（`grok-imagine-image`、`grok-imagine-image-pro`，接入 `/v1/images/generations` 与 `/v1/images/edits`）。
+- 升级模型发现逻辑：拉取 `/v1/models` 文本模型的同时，对 `/v1/images/generations` 与 `/v1/videos/generations` 执行零消耗权限探活，自动暴露账号可用的多模态生图与 `grok-imagine-video-1.5` 视频模型。
+- 独立配置新增默认生图宽高比（`defaultImageAspectRatio`）与默认生图张数（`defaultImageCount`）。
+- 移除「使用说明」中冗余的 Device OAuth 指引卡片，登录入口统一收敛在「登录账号」页签。
+
 ## 1.1.0
 
 - 接入 PrismGate 原生设备授权，浏览器确认后自动保存账号，支持等待、降频、过期和拒绝状态。

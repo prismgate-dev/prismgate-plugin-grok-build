@@ -4,15 +4,16 @@
   "family": "Grok",
   "service": "grok-build",
   "adapter": "grok-build",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "protocolVersion": 1,
   "entry": "index.mjs",
   "accountDriver": "device-oauth",
   "capabilities": [
     "text",
+    "image",
     "video"
   ],
-  "summary": "使用 Grok Build OAuth 订阅进行文本对话和 Imagine 1.5 视频生成，按账号实时发现模型。",
+  "summary": "使用 Grok Build OAuth 订阅进行文本对话、Imagine 生图/改图与 Imagine 1.5 视频生成，按账号实时发现可用模型。",
   "permissions": {
     "network": [
       "auth.x.ai",
@@ -22,6 +23,30 @@
     "cli": []
   },
   "configSchema": [
+    {
+      "key": "defaultImageAspectRatio",
+      "label": "默认生图宽高比",
+      "type": "select",
+      "default": "1:1",
+      "options": [
+        { "value": "1:1", "label": "1:1" },
+        { "value": "16:9", "label": "16:9" },
+        { "value": "9:16", "label": "9:16" },
+        { "value": "4:3", "label": "4:3" },
+        { "value": "3:4", "label": "3:4" },
+        { "value": "3:2", "label": "3:2" },
+        { "value": "2:3", "label": "2:3" }
+      ]
+    },
+    {
+      "key": "defaultImageCount",
+      "label": "默认生图张数",
+      "type": "number",
+      "default": 1,
+      "min": 1,
+      "max": 4,
+      "step": 1
+    },
     {
       "key": "defaultVideoDuration",
       "label": "默认视频时长（秒）",

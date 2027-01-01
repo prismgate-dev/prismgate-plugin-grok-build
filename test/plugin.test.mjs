@@ -42,6 +42,9 @@ test('实时模型发现按账号授权，排除隐藏及不支持的模型', as
   const b = add(ctx, 'B', 'Bearer fixture-b');
   const tokens = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url === BASE + '/images/generations' || url === BASE + '/videos/generations') {
+      return new Response('', { status: 403 });
+    }
     assert.equal(url, BASE + '/models');
     assert.equal(options.redirect, 'error');
     assert.equal(options.headers['x-xai-token-auth'], 'xai-grok-cli');
@@ -49,7 +52,7 @@ test('实时模型发现按账号授权，排除隐藏及不支持的模型', as
     const auth = options.headers.authorization;
     tokens.push(auth);
     const rows = [{ _meta: { modelId: model } }, { id: 'grok-hidden', _meta: { hidden: true } },
-      { id: 'grok-imagine-image' }, { id: 'grok-denied', allowed: false }];
+      { id: 'grok-realtime-audio' }, { id: 'grok-denied', allowed: false }];
     if (auth === 'Bearer fixture-b') rows.push({ id: VIDEO_MODEL });
     return Response.json({ data: rows });
   });
@@ -310,4 +313,62 @@ test('设备授权异常不暴露上游敏感信息或写入无效账号', async
       { message: 'Grok Build 设备授权失败，请重新获取授权码' });
   }
   assert.equal(ctx.store.read(accountsKey), undefined);
+});
+
+test('零消耗端点探活按账号权限自动暴露多模态生图与视频模型，且清空冗余 guides', async t => {
+  const ctx = context();
+  const a = add(ctx, 'A', 'Bearer fixture-a');
+  const b = add(ctx, 'B', 'Bearer fixture-b');
+  assert.deepEqual(plugin.guides(), []);
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const auth = options.headers.authorization;
+    if (url === BASE + '/models') return Response.json({ data: [{ id: 'grok-4.7', name: 'Grok 4.7' }] });
+    if (url === BASE + '/images/generations') {
+      return Response.json({ code: 'invalid-argument', error: 'Prompt cannot be empty.' }, { status: 400 });
+    }
+    if (url === BASE + '/videos/generations') {
+      return auth === 'Bearer fixture-a'
+        ? Response.json({ code: 'invalid-argument', error: 'Prompt cannot be empty.' }, { status: 400 })
+        : new Response('', { status: 403 });
+    }
+    throw new Error('Unexpected URL: ' + url);
+  });
+  const rows = await plugin.refreshModels(ctx);
+  assert.deepEqual(rows.map(r => [r.id, r.category, r.accountIds]), [
+    ['grok-4.7', 'text', [a, b]],
+    ['grok-imagine-image', 'image', [a, b]],
+    ['grok-imagine-image-pro', 'image', [a, b]],
+    [VIDEO_MODEL, 'video', [a]],
+  ]);
+});
+
+test('Imagine 生图、图生图编辑与 testModel 正确读取默认配置并返回图片结果', async t => {
+  const ctx = context();
+  const a = add(ctx, 'A', 'Bearer fixture-a');
+  ctx.store.save('plugin-config/grok-build', { defaultImageAspectRatio: '16:9', defaultImageCount: 2 });
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    calls.push({ url, body: options.body ? JSON.parse(options.body) : null });
+    return Response.json({
+      data: [{ url: 'https://imgen.x.ai/xai-imgen/test.jpeg', mime_type: 'image/jpeg' }],
+    });
+  });
+  const gen = await plugin.execute(ctx, {
+    accountId: a, kind: 'image', model: 'grok-imagine-image-pro',
+    body: { prompt: 'titanium cube' },
+  });
+  assert.equal(gen.status, 200);
+  assert.deepEqual(gen.body.images, ['https://imgen.x.ai/xai-imgen/test.jpeg']);
+  assert.equal(calls[0].url, BASE + '/images/generations');
+  assert.deepEqual(calls[0].body, {
+    model: 'grok-imagine-image-pro', prompt: 'titanium cube', n: 2, aspect_ratio: '16:9',
+  });
+
+  const edit = await plugin.execute(ctx, {
+    accountId: a, kind: 'edit', model: 'grok-imagine-image',
+    body: { prompt: 'make it gold', image: 'https://imgen.x.ai/source.png', n: 1 },
+  });
+  assert.equal(edit.status, 200);
+  assert.equal(calls[1].url, BASE + '/images/edits');
+  assert.equal(calls[1].body.image.url, 'https://imgen.x.ai/source.png');
 });

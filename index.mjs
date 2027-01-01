@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { CLIENT_ID, TOKEN_URL, field, accessToken, credentialKey, discardPending, fingerprint, parseCredential } from './oauth.mjs';
 import { BASE, errorResult, RequestError, responseJson, send } from './upstream.mjs';
 import { chatPayload, chatResult } from './chat.mjs';
+import { IMAGE_MODELS, IMAGE_MODEL_IDS, imagePayload, imageResult } from './image.mjs';
 import { VIDEO_MODEL, videoCreated, videoId, videoPayload, videoStatus } from './video.mjs';
 
 const id = 'grok-build';
@@ -13,13 +14,7 @@ const active = (ctx, accountId) => accountList(ctx).filter(account => account.en
 const running = ctx => !ctx.store.read('stopped') && active(ctx).length > 0;
 const catalogRequests = new Map();
 
-export const guides = () => [{
-  id: 'device-oauth',
-  title: '通过 Device OAuth 授权 Grok Build',
-  description: '打开验证链接并确认短码，授权后自动保存账号。',
-  localFile: 'README.md',
-  localLabel: '打开 Device OAuth 授权步骤',
-}];
+export const guides = () => [];
 
 async function request(ctx, account, path, options = {}) {
   const access = await accessToken(ctx, account);
@@ -38,6 +33,19 @@ async function request(ctx, account, path, options = {}) {
   return response;
 }
 
+async function probeEndpointAvailable(ctx, account, path) {
+  try {
+    const access = await accessToken(ctx, account);
+    if (!active(ctx, account.id).some(row => row.revision === account.revision) || !running(ctx)) return false;
+    const response = await send(access, path, { payload: {}, signal: ctx.signal, timeout: 10000 });
+    await response.body?.cancel();
+    // 上游对空 payload 返回 400 / 422（参数校验错误）代表端点在线且当前账号鉴权通过；401/403/404 代表不可用。
+    return response.status === 400 || response.status === 422;
+  } catch {
+    return false;
+  }
+}
+
 export async function discoverModels(ctx, account) {
   const response = await request(ctx, account, '/models');
   const body = await responseJson(response);
@@ -48,11 +56,26 @@ export async function discoverModels(ctx, account) {
     const modelId = model?.id || model?.model || model?.modelId || model?._meta?.model || model?._meta?.modelId;
     if (typeof modelId !== 'string' || !modelId.trim()) continue;
     const name = modelId.trim();
-    if (name !== VIDEO_MODEL && /image|imagine|video|audio|speech|music|realtime|embedding|moderation/i.test(name)) continue;
+    if (name !== VIDEO_MODEL && !IMAGE_MODEL_IDS.has(name) && /image|imagine|video|audio|speech|music|realtime|embedding|moderation/i.test(name)) continue;
     rows.set(name, {
-      id: name, category: name === VIDEO_MODEL ? 'video' : 'text',
-      title: typeof model.name === 'string' ? model.name : name, source: 'live',
+      id: name,
+      category: name === VIDEO_MODEL ? 'video' : IMAGE_MODEL_IDS.has(name) ? 'image' : 'text',
+      title: typeof model.name === 'string' ? model.name : name,
+      source: 'live',
     });
+  }
+  // cli-chat-proxy.grok.com/v1/models 仅列文本模型；对生图和生视频端点做零消耗校验探测以按账号真实权限暴露多模态模型。
+  const [hasImage, hasVideo] = await Promise.all([
+    IMAGE_MODELS.every(m => rows.has(m.id)) ? true : probeEndpointAvailable(ctx, account, '/images/generations'),
+    rows.has(VIDEO_MODEL) ? true : probeEndpointAvailable(ctx, account, '/videos/generations'),
+  ]);
+  if (hasImage) {
+    for (const m of IMAGE_MODELS) {
+      if (!rows.has(m.id)) rows.set(m.id, { id: m.id, category: 'image', title: m.title, source: 'live' });
+    }
+  }
+  if (hasVideo && !rows.has(VIDEO_MODEL)) {
+    rows.set(VIDEO_MODEL, { id: VIDEO_MODEL, category: 'video', title: 'Grok Imagine Video 1.5', source: 'live' });
   }
   return [...rows.values()];
 }
@@ -264,6 +287,14 @@ export default {
       }
       const body = req.body ?? {};
       const model = req.model ?? body.model ?? (req.task && req.kind === 'video' ? VIDEO_MODEL : undefined);
+      if (req.kind === 'image' || req.kind === 'edit' || IMAGE_MODEL_IDS.has(model)) {
+        const imageModel = IMAGE_MODEL_IDS.has(model) ? model : IMAGE_MODELS[0].id;
+        const config = ctx.getConfig?.() ?? ctx.store.read('plugin-config/' + id) ?? {};
+        const { path, payload } = imagePayload(body, imageModel, config);
+        return await imageResult(await request(ctx, account, path, {
+          payload, model: imageModel, timeout: 120000,
+        }));
+      }
       if (req.kind === 'video' || model === VIDEO_MODEL) {
         if (model !== VIDEO_MODEL) throw new RequestError(400, 'INVALID_MODEL', '此视频模型不受 Grok Build 插件支持');
         if (req.task) {
@@ -278,7 +309,7 @@ export default {
         }));
       }
       if (!model || !['chat', 'responses', undefined].includes(req.kind)) {
-        throw new RequestError(400, 'INVALID_MODEL', '请选择 Grok Build 文本或视频模型');
+        throw new RequestError(400, 'INVALID_MODEL', '请选择 Grok Build 文本、图像或视频模型');
       }
       const responses = req.kind === 'responses';
       const payload = chatPayload(body, model, responses);
@@ -295,7 +326,8 @@ export default {
     const started = Date.now();
     const candidate = (await this.models(ctx, { accountId: args.accountId })).find(row => row.id === args.model);
     const prompt = String(args.prompt || 'Hi');
-    const req = { accountId: candidate?.accountId, model: args.model, kind: candidate?.category === 'video' ? 'video' : 'chat',
+    const kind = candidate?.category === 'video' ? 'video' : candidate?.category === 'image' ? 'image' : 'chat';
+    const req = { accountId: candidate?.accountId, model: args.model, kind,
       body: { prompt, messages: [{ role: 'user', content: prompt }] } };
     let result = candidate?.accountId ? await this.execute(ctx, req)
       : { status: 403, body: { error: '当前账号无可用模型' } };
@@ -306,9 +338,10 @@ export default {
     }
     const { body } = result;
     const videos = body.videos ?? [];
-    const text = body.choices?.[0]?.message?.content || (videos.length ? '已生成视频' : '');
-    return { ok: result.status < 300 && Boolean(videos.length || text),
-      text, videos, images: [], audios: [], error: body.error || (text ? '' : '未收到已完成的模型响应'),
+    const images = body.images ?? [];
+    const text = body.choices?.[0]?.message?.content || (videos.length ? '已生成视频' : images.length ? '已生成图片' : '');
+    return { ok: result.status < 300 && Boolean(videos.length || images.length || text),
+      text, videos, images, audios: [], error: body.error || (text ? '' : '未收到已完成的模型响应'),
       elapsed_ms: Date.now() - started };
   },
 };
