@@ -5,18 +5,26 @@ const version = '2.0.15';
 const agent = randomUUID();
 
 export class RequestError extends Error {
-  constructor(status, code, message, retryAfterMs) {
+  constructor(status, code, message, retryAfterMs, cooldownScope) {
     super(message);
     this.status = status;
     this.code = code;
     this.retryAfterMs = retryAfterMs;
+    this.cooldownScope = cooldownScope;
   }
 
   result() {
     const body = { code: this.code, error: this.message };
     if (this.status !== 429) return { status: this.status, body };
     const retryAfterMs = this.retryAfterMs ?? 60000;
-    return { status: 429, retryable: true, retryAfterMs, body: { ...body, retryable: true, retryAfterMs } };
+    const cooldownScope = this.cooldownScope ?? 'model';
+    return {
+      status: 429,
+      retryable: true,
+      retryAfterMs,
+      cooldownScope,
+      body: { ...body, retryable: true, retryAfterMs, cooldownScope },
+    };
   }
 }
 
@@ -41,7 +49,7 @@ export async function responseJson(response) {
   }
 }
 
-export function rateError(headers, detail = '') {
+export function rateError(headers, detail = '', cooldownScope = 'model') {
   const value = headers.get('retry-after');
   let delay = Number(headers.get('retry-after-ms'));
   if (value) delay = /^\d+(?:\.\d+)?$/.test(value.trim()) ? Number(value) * 1000 : Date.parse(value) - Date.now();
@@ -52,7 +60,7 @@ export function rateError(headers, detail = '') {
       .reduce((ms, [, amount, unit]) => ms + Number(amount) * units[unit.toLowerCase()] * 1000, 0);
   }
   return new RequestError(429, 'RATE_LIMITED', '当前 Grok Build 账号暂时受限，可切换到其他可用账号',
-    Number.isFinite(delay) && delay > 0 ? delay : undefined);
+    Number.isFinite(delay) && delay > 0 ? delay : undefined, cooldownScope);
 }
 
 export async function errorResult(response, operation) {
@@ -63,9 +71,9 @@ export async function errorResult(response, operation) {
       (detail === null || /"(?:request_id|task_id|id|accepted|submitted)"\s*:\s*(?:"[^"]+"|true)/.test(detail))) {
     return new RequestError(502, 'SUBMISSION_UNKNOWN', 'Grok Build 可能已受理视频请求');
   }
-  if (status === 429 || ([400, 403].includes(status) &&
-      /weekly\s+(?:usage|quota|limit)|usage_pool_exhausted|weekly[_-](?:quota|limit)/i.test(detail || ''))) {
-    return rateError(response.headers, detail || '');
+  const weeklyExhausted = /weekly\s+(?:usage|quota|limit)|usage_pool_exhausted|weekly[_-](?:quota|limit)/i.test(detail || '');
+  if (status === 429 || ([400, 403].includes(status) && weeklyExhausted)) {
+    return rateError(response.headers, detail || '', weeklyExhausted ? 'account' : 'model');
   }
   if (operation === 'oauth' && [400, 401, 403].includes(status)) {
     return new RequestError(401, 'OAUTH_REQUIRED', 'Grok Build OAuth 授权已失效或无法续期，请重新授权');
